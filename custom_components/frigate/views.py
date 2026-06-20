@@ -43,6 +43,25 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
+# A single, cached SSL context for upstreams where certificate verification is
+# disabled (CONF_VALIDATE_SSL is False). ssl.create_default_context() loads the
+# system trust store from disk, which is blocking I/O; on Python 3.14 Home
+# Assistant's event-loop protection flags it and, under streaming load, proxied
+# requests stall or reset. Build it at most once and reuse it instead of
+# rebuilding it on every proxied request.
+_INSECURE_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _get_insecure_ssl_context() -> ssl.SSLContext:
+    """Return a cached SSL context that skips certificate verification."""
+    global _INSECURE_SSL_CONTEXT
+    if _INSECURE_SSL_CONTEXT is None:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        _INSECURE_SSL_CONTEXT = ctx
+    return _INSECURE_SSL_CONTEXT
+
 
 def get_default_config_entry(hass: HomeAssistant) -> ConfigEntry | None:
     """Get the default Frigate config entry.
@@ -142,14 +161,17 @@ class FrigateProxyViewMixin:
         result: ProxiedURL = self._get_proxied_url_impl(request, **kwargs)
         if result.ssl_context is not None:
             return result
+        # An SSL context is only ever applied to https upstreams. For a plaintext
+        # http upstream it would be created-but-unused, so never build one.
+        if not result.url or URL(result.url).scheme != "https":
+            return result
         config_entry = self._get_config_entry_for_request(
             request, kwargs.get("frigate_instance_id")
         )
         if config_entry and not config_entry.data.get(CONF_VALIDATE_SSL, True):
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            return dataclasses.replace(result, ssl_context=ctx)
+            return dataclasses.replace(
+                result, ssl_context=_get_insecure_ssl_context()
+            )
         return result
 
     def _get_proxied_url_impl(
